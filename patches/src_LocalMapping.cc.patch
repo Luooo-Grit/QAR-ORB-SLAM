@@ -1,0 +1,43 @@
+--- a/src/LocalMapping.cc
++++ b/src/LocalMapping.cc
+@@ -25,6 +25,7 @@
+ 
+ #include<mutex>
+ #include<chrono>
++#include "ORBInnovationConfig.h"
+ 
+ namespace ORB_SLAM3
+ {
+@@ -80,8 +81,11 @@
+             // std::cout << "LM" << std::endl;
+             std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+ 
+-            // BoW conversion and insertion in Map
+-            ProcessNewKeyFrame();
++    // BoW conversion and insertion in Map
++#ifdef ORB_INNOVATION_TIMING
++    auto _lm_t0 = std::chrono::steady_clock::now();
++#endif
++    ProcessNewKeyFrame();
+             std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
+ 
+             // Check recent MapPoints
+@@ -224,9 +228,15 @@
+             std::chrono::steady_clock::time_point t7 = std::chrono::steady_clock::now();
+ 
+             mpLoopCloser->InsertKeyFrame(mpCurrentKeyFrame);
+-            std::chrono::steady_clock::time_point t8 = std::chrono::steady_clock::now();
+-
+-            double t_procKF = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(t1 - t0).count();
++    std::chrono::steady_clock::time_point t8 = std::chrono::steady_clock::now();
++
++#ifdef ORB_INNOVATION_TIMING
++    auto _lm_t1 = std::chrono::steady_clock::now();
++    double _lm_ms = std::chrono::duration<double,std::milli>(_lm_t1 - _lm_t0).count();
++    ORB_SLAM3::g_timing().recordBackend("localmapping", _lm_ms);
++#endif
++
++    double t_procKF = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(t1 - t0).count();
+             double t_MPcull = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(t2 - t1).count();
+             double t_CheckMP = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(t3 - t2).count();
+             double t_searchNeigh = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(t4 - t3).count();

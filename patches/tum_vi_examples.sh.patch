@@ -1,0 +1,11 @@
+--- a/tum_vi_examples.sh
++++ b/tum_vi_examples.sh
+@@ -1,5 +1,7 @@
+ #!/bin/bash
+-pathDatasetTUM_VI='/Datasets/TUM_VI' #Example, it is necesary to change it by the dataset path
++cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1   # repository root, relative paths below
++source "./script/env.sh"
++pathDatasetTUM_VI="${TUMVI_DIR:-$QAR_DATA_ROOT/TUM_VI}"   # default ./datasets/TUM_VI, override with TUMVI_DIR
+ 
+ #------------------------------------
+ # Monocular Examples

@@ -1,0 +1,577 @@
+--- a/src/ORBextractor.cc
++++ b/src/ORBextractor.cc
+@@ -59,6 +59,16 @@
+ #include <iostream>
+ 
+ #include "ORBextractor.h"
++
++#include <chrono>
++#include <fstream>
++#include <mutex>
++#include <vector>
++#include <cmath>
++#ifdef __linux__
++#include <sys/stat.h>
++#include <sys/types.h>
++#endif
+ 
+ 
+ using namespace cv;
+@@ -760,6 +770,158 @@
+         return vResultKeys;
+     }
+ 
++#if defined(ORB_USE_ADAPTIVE_FAST) || defined(ORB_USE_SPECULAR_RESAMPLE) || defined(ORB_INNOVATION_QUALITY)
++    // Shared per-block statistics: the carrier of the QAR idea that both stages use one set of
++    // (over-exposed ratio, sigma) descriptors. Built once per pyramid level as a saturated-pixel
++    // integral image plus grey / grey-squared integral images, so every per-block statistic of
++    // ETA-FAST (octree-cell granularity) and SBA-FR (mask-block / quality-grid granularity) is an
++    // O(1) lookup instead of a repeated countNonZero / meanStdDev sweep. Coordinates are absolute
++    class ORBBlockStats
++    {
++    public:
++        ORBBlockStats(const cv::Mat& img, int satThresh)
++        {
++            CV_Assert(img.type() == CV_8UC1);
++            // Saturated-pixel integral image: integral of the 0/255 mask (int32 is exact; cast to CV_64F)
++            cv::Mat sat8, satII;
++            cv::compare(img, satThresh, sat8, cv::CMP_GE);
++            cv::integral(sat8, satII);
++            mSatII = ToF64(satII);
++            // Grey / grey-squared integral images: a CV_64F source yields a CV_64F integral summed in double
++            cv::Mat img64, sq64, sumII, sqII;
++            img.convertTo(img64, CV_64F);
++            sq64 = img64.mul(img64);
++            cv::integral(img64, sumII);
++            cv::integral(sq64, sqII);
++            mSumII = ToF64(sumII);
++            mSqII  = ToF64(sqII);
++        }
++
++        // Saturated-pixel ratio of a block, equal to countNonZero(block >= satThresh)/(w*h)
++        double satRatio(int x, int y, int w, int h) const
++        {
++            if(w <= 0 || h <= 0) return 0.0;
++            return (rectSum(mSatII, x, y, w, h)/255.0)/(double)(w*h);
++        }
++
++        // Population standard deviation of a block, equal to meanStdDev(block)[0]
++        double stdDev(int x, int y, int w, int h) const
++        {
++            if(w <= 0 || h <= 0) return 0.0;
++            const double n = (double)(w*h);
++            const double mean = rectSum(mSumII, x, y, w, h)/n;
++            const double var  = rectSum(mSqII,  x, y, w, h)/n - mean*mean;
++            return var > 0.0 ? std::sqrt(var) : 0.0;
++        }
++
++    private:
++        // Normalize to CV_64F; a CV_64F input is passed through without copying
++        static cv::Mat ToF64(const cv::Mat& m)
++        {
++            if(m.depth() == CV_64F) return m;
++            cv::Mat r;
++            m.convertTo(r, CV_64F);
++            return r;
++        }
++
++        // Integral image of size (W+1) x (H+1); first row and column are zero
++        static double rectSum(const cv::Mat& ii, int x, int y, int w, int h)
++        {
++            const int x1 = x + w, y1 = y + h;
++            return ii.at<double>(y1, x1) - ii.at<double>(y, x1)
++                 - ii.at<double>(y1, x) + ii.at<double>(y, x);
++        }
++
++        cv::Mat mSatII, mSumII, mSqII;
++    };
++
++#ifdef ORB_INNOVATION_QUALITY
++    // Four-state quality field: same criteria and parameters as inside SBA-FR (SpecularResample),
++    // used to tag the retained keypoints (BOUNDARY / OVER_INTERIOR / WEAK / NORMAL). The tag travels
++    // to Frame through cv::KeyPoint::class_id and feeds the sequence-level per-class inlier rate.
++    // Compiled only in the ORB_INNOVATION_QUALITY analysis build; no effect on the ETA-FAST / SBA-FR path.
++    // Coordinate frame: the level-relative frame of the candidates (ROI origin = (minBorderX, minBorderY)).
++    class ORBQualityField
++    {
++    public:
++        ORBQualityField(const cv::Mat& image, const ORBBlockStats& stats,
++                        int minBorderX, int minBorderY, int width, int height, double scale)
++        {
++            if (width <= 0 || height <= 0) { mOk = false; return; }
++            mOk = true;
++            const cv::Mat imgROI = image(cv::Rect(minBorderX, minBorderY, width, height));
++            const int w = imgROI.cols, h = imgROI.rows;
++
++            const int overBW = max(1, (int)(ORB_F_OVER_BW / scale + 0.5));
++            const int overBH = max(1, (int)(ORB_F_OVER_BH / scale + 0.5));
++            const int cellW  = max(1, (int)(ORB_F_CELL_W  / scale + 0.5));
++            const int cellH  = max(1, (int)(ORB_F_CELL_H  / scale + 0.5));
++            mCellW = cellW; mCellH = cellH;
++
++            // 1. Over-exposure mask (35-px blocks, scaled) + closing to merge fragments (same parameters as SpecularResample)
++            cv::Mat overMask = cv::Mat::zeros(imgROI.size(), CV_8UC1);
++            for (int y = 0; y < h; y += overBH)
++            {
++                int bh = min(overBH, h - y);
++                for (int x = 0; x < w; x += overBW)
++                {
++                    int bw = min(overBW, w - x);
++                    if (stats.satRatio(minBorderX + x, minBorderY + y, bw, bh) > ORB_F_OE_THR)
++                        overMask(cv::Rect(x, y, bw, bh)) = 255;
++                }
++            }
++            cv::Mat kClose = getStructuringElement(MORPH_RECT, cv::Size(7, 7));
++            morphologyEx(overMask, overMask, MORPH_CLOSE, kClose);
++            mOverMask = overMask;
++
++            // 2. Boundary band: a w_b-wide transition ring around the over-exposed region
++            const int w_b = max(1, (int)(ORB_F_W_B / scale + 0.5));
++            cv::Mat kDil = getStructuringElement(MORPH_RECT, cv::Size(2 * w_b + 1, 2 * w_b + 1));
++            cv::Mat overDil; dilate(overMask, overDil, kDil);
++            cv::Mat invMask; bitwise_not(overMask, invMask);
++            bitwise_and(overDil, invMask, mBoundaryBand);
++
++            // 3. Grid std lookup at quality-grid granularity
++            const int cellCols = (w + cellW - 1) / cellW;
++            const int cellRows = (h + cellH - 1) / cellH;
++            mCellCols = cellCols; mCellRows = cellRows;
++            mCellStd.assign(cellCols * cellRows, 0.f);
++            for (int cy = 0; cy < cellRows; cy++)
++                for (int cx = 0; cx < cellCols; cx++)
++                {
++                    int x0 = cx * cellW, y0 = cy * cellH;
++                    mCellStd[cy * cellCols + cx] = (float)stats.stdDev(minBorderX + x0, minBorderY + y0,
++                                                                       min(cellW, w - x0), min(cellH, h - y0));
++                }
++        }
++
++        // Decision order identical to SpecularResample::orbClassifyKp: boundary > over-exposed > weak > normal
++        int classify(const cv::Point2f& p) const
++        {
++            if (!mOk) return 0;
++            int x = (int)p.x, y = (int)p.y;
++            if (x < 0 || y < 0 || x >= mBoundaryBand.cols || y >= mBoundaryBand.rows) return 0;
++            if (mBoundaryBand.at<uchar>(y, x) > 0) return 3;   // boundary band
++            if (mOverMask.at<uchar>(y, x) > 0)    return 1;    // over-exposed interior
++            float cellStd = 0.f;
++            int cx = min(x / mCellW, mCellCols - 1);
++            int cy = min(y / mCellH, mCellRows - 1);
++            if (cx >= 0 && cy >= 0 && cx < mCellCols && cy < mCellRows)
++                cellStd = mCellStd[cy * mCellCols + cx];
++            if (cellStd < (float)ORB_F_SIGMA_WEAK) return 2;   // weak texture
++            return 0;                                          // normal
++        }
++
++    private:
++        bool mOk = false;
++        cv::Mat mOverMask, mBoundaryBand;
++        std::vector<float> mCellStd;
++        int mCellW = 1, mCellH = 1, mCellCols = 1, mCellRows = 1;
++    };
++#endif
++
++#endif
++
+     void ORBextractor::ComputeKeyPointsOctTree(vector<vector<KeyPoint> >& allKeypoints)
+     {
+         allKeypoints.resize(nlevels);
+@@ -783,6 +945,36 @@
+             const int nRows = height/W;
+             const int wCell = ceil(width/nCols);
+             const int hCell = ceil(height/nRows);
++
++#if defined(ORB_USE_ADAPTIVE_FAST) || defined(ORB_USE_SPECULAR_RESAMPLE) || defined(ORB_INNOVATION_QUALITY)
++            // [Shared precomputation] per-block statistics (saturated ratio + sigma) are built once per level
++            // and used by both stages. Both use the same saturation threshold (240 = 0.94 x 255, consistent
++            // with Equation (1)) and the mask is built with cv::CMP_GE, i.e. >= 240; the offline scripts must
++            // use the same rule and must not use > 250.
++            // The precomputation cost is charged to the first consumer: eta_fast_ms if ETA-FAST is on, else sba_fhr_ms.
++            int kSatThresh;
++#ifdef ORB_USE_ADAPTIVE_FAST
++            kSatThresh = ORB_AFAST_SAT_THRESH;
++#else
++            kSatThresh = ORB_F_SAT_THRESH;
++#endif
++#ifdef ORB_INNOVATION_TIMING
++            auto _t0_stat = std::chrono::steady_clock::now();
++#endif
++            const ORBBlockStats blockStats(mvImagePyramid[level], kSatThresh);
++#ifdef ORB_INNOVATION_TIMING
++            auto _t1_stat = std::chrono::steady_clock::now();
++            double _stat_ms = std::chrono::duration<double,std::milli>(_t1_stat-_t0_stat).count();
++#if defined(ORB_USE_ADAPTIVE_FAST)
++            g_timing().addEtaMs(_stat_ms);
++#elif defined(ORB_USE_SPECULAR_RESAMPLE)
++            g_timing().addSbaMs(_stat_ms);
++#endif
++            // With neither contribution defined (quality-analysis build on the G0 baseline) the cost is not
++            // split out: it stays inside baseline_feature = feature - eta - sba, so that sba_fhr_ms of the
++            // SBA-free G0 group is not spuriously non-zero and the timing comparison stays clean.
++#endif
++#endif
+ 
+             for(int i=0; i<nRows; i++)
+             {
+@@ -804,41 +996,89 @@
+                         maxX = maxBorderX;
+ 
+                     vector<cv::KeyPoint> vKeysCell;
+-
+-                    FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+-                         vKeysCell,iniThFAST,true);
+-
+-                    /*if(bRight && j <= 13){
+-                        FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+-                             vKeysCell,10,true);
++                    Mat cellImage = mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX);
++
++#ifdef ORB_USE_ADAPTIVE_FAST
++                    // Contribution 1: block-wise adaptive FAST (raise on over-exposure, lower on weak texture,
++                    // keep the native threshold on normal blocks with the 7 fallback)
++                    {
++#ifdef ORB_INNOVATION_TIMING
++                        auto _t0_eta = std::chrono::steady_clock::now();
++#endif
++                        const int cw = cellImage.cols, ch = cellImage.rows;
++                        double over_ratio_i = 0.0, sigma_i = 0.0;
++                        if(cw > 0 && ch > 0)
++                        {
++                            // Exactly the cellImage rectangle (absolute coordinates [int(iniX),int(maxX)) x [int(iniY),int(maxY))),
++                            // read from the shared integral images in O(1)
++                            over_ratio_i = blockStats.satRatio((int)iniX, (int)iniY, cw, ch);
++                            sigma_i       = blockStats.stdDev((int)iniX, (int)iniY, cw, ch);
++                        }
++                        int fast_th;
++                        // ----------------------------------------------------------
++                        // REV 2026-11-10 (reviewer R1-1): "simple block-wise
++                        // threshold" control.  Only active when the environment
++                        // variable ORB_AFAST_MODE=1 is set; with the default
++                        // value 0 this branch is skipped and the code below is
++                        // bit-for-bit identical to the published ETA-FAST.
++                        // Definition: weak-texture block -> T_LOW (7), any other
++                        // block -> iniThFAST (20).  No continuous sigma
++                        // modulation, no over-exposure branch.
++                        // ----------------------------------------------------------
++                        if(orbAblation::params().afastMode == 1)
++                        {
++                            fast_th = (sigma_i < ORB_AFAST_SIGMA_WEAK)
++                                    ? ORB_AFAST_T_LOW_MIN : iniThFAST;
++                        }
++                        else if(over_ratio_i > ORB_AFAST_OE_THR)
++                        {
++                            // The direction is switchable for the ablation: the default +1 raises the threshold to suppress
++                            // saturated spurious corners; ORB_AFAST_OVER_DIR=-1 lowers it instead and serves as the
++                            // opposite-direction control. Both directions share ORB_AFAST_K_OVER with opposite signs, so the
++                            // modulation is symmetric; the lowering side is bounded by ORB_AFAST_T_LOW_MIN (= 7, the native
++                            // minThFAST), so an over-exposed block never falls below the native low threshold and never floods
++                            // the pool with meaningless dense corners.
++                            const int overDir = orbAblation::params().overDir;
++                            double Ti;
++                            if(overDir >= 0)
++                            {
++                                Ti = ORB_AFAST_T_BASE + ORB_AFAST_K_OVER*over_ratio_i;
++                                Ti = std::max((double)ORB_AFAST_T_BASE, std::min((double)ORB_AFAST_T_HIGH_MAX, Ti));
++                            }
++                            else
++                            {
++                                Ti = ORB_AFAST_T_BASE - ORB_AFAST_K_OVER*over_ratio_i;
++                                Ti = std::max((double)ORB_AFAST_T_LOW_MIN, std::min((double)ORB_AFAST_T_BASE, Ti));
++                            }
++                            fast_th = cvRound(Ti);
++                        }
++                        else if(sigma_i < ORB_AFAST_SIGMA_WEAK)
++                        {
++                            double sn = (ORB_AFAST_SIGMA_MAX-ORB_AFAST_SIGMA_MIN < 1e-6) ? 0.0
++                                        : (sigma_i-ORB_AFAST_SIGMA_MIN)/(ORB_AFAST_SIGMA_MAX-ORB_AFAST_SIGMA_MIN);
++                            sn = std::max(0.0, std::min(1.0, sn));
++                            double Ti = ORB_AFAST_T_BASE - ORB_AFAST_K_WEAK*(1.0 - sn);
++                            Ti = std::max((double)ORB_AFAST_T_LOW_MIN, std::min((double)ORB_AFAST_T_BASE, Ti));
++                            fast_th = cvRound(Ti);
++                        }
++                        else
++                            fast_th = iniThFAST;
++                        FAST(cellImage, vKeysCell, fast_th, true);
++                        if(fast_th == iniThFAST && vKeysCell.empty())
++                            FAST(cellImage, vKeysCell, minThFAST, true);
++#ifdef ORB_INNOVATION_TIMING
++                        auto _t1_eta = std::chrono::steady_clock::now();
++                        g_timing().addEtaMs(std::chrono::duration<double,std::milli>(_t1_eta-_t0_eta).count());
++#endif
+                     }
+-                    else if(!bRight && j >= 16){
+-                        FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+-                             vKeysCell,10,true);
+-                    }
+-                    else{
+-                        FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+-                             vKeysCell,iniThFAST,true);
+-                    }*/
+-
++#else
++                    FAST(cellImage, vKeysCell, iniThFAST, true);
+ 
+                     if(vKeysCell.empty())
+                     {
+-                        FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+-                             vKeysCell,minThFAST,true);
+-                        /*if(bRight && j <= 13){
+-                            FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+-                                 vKeysCell,5,true);
+-                        }
+-                        else if(!bRight && j >= 16){
+-                            FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+-                                 vKeysCell,5,true);
+-                        }
+-                        else{
+-                            FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+-                                 vKeysCell,minThFAST,true);
+-                        }*/
++                        FAST(cellImage, vKeysCell, minThFAST, true);
+                     }
++#endif
+ 
+                     if(!vKeysCell.empty())
+                     {
+@@ -856,8 +1096,62 @@
+             vector<KeyPoint> & keypoints = allKeypoints[level];
+             keypoints.reserve(nfeatures);
+ 
++#ifdef ORB_USE_SPECULAR_RESAMPLE
++            // Contribution 2 (SBA-FR): specular-boundary-aware harvesting with quality protection
++            // (quality-aware rebalancing)
++            int fb=0, fo=0, fw=0, fn=0;
++#ifdef ORB_INNOVATION_TIMING
++            {
++                auto _t0_sba = std::chrono::steady_clock::now();
++#endif
++            keypoints = SpecularResample(mvImagePyramid[level], blockStats, vToDistributeKeys, level,
++                                         minBorderX, maxBorderX, minBorderY, maxBorderY,
++                                         mnFeaturesPerLevel[level], fb, fo, fw, fn);
++#ifdef ORB_INNOVATION_TIMING
++                auto _t1_sba = std::chrono::steady_clock::now();
++                g_timing().addSbaMs(std::chrono::duration<double,std::milli>(_t1_sba-_t0_sba).count());
++            }
++            // Probe: counts of the four classes among the final keypoints of this level. fb/fw/fo/fn are the
++            // exit counters of SpecularResample and are reused as-is, with no extra traversal. Class order for
++            // addClassCounts(N,O,W,B).
++            g_timing().addClassCounts(fn, fo, fw, fb);
++#endif
++#else
+             keypoints = DistributeOctTree(vToDistributeKeys, minBorderX, maxBorderX,
+                                           minBorderY, maxBorderY,mnFeaturesPerLevel[level], level);
++#endif
++
++#if defined(ORB_INNOVATION_QUALITY) && !defined(ORB_USE_SPECULAR_RESAMPLE)
++            // Without SBA-FR (G0 baseline / G1 ETA-FAST only) this function builds the quality field itself and
++            // tags the keypoints produced by the octree, so the per-class inlier statistics have a baseline.
++            // With SBA-FR the tags are already assigned inside SpecularResample and are not rebuilt.
++            {
++                const ORBQualityField qfield(mvImagePyramid[level], blockStats,
++                                             minBorderX, minBorderY, (int)width, (int)height,
++                                             mvScaleFactor[level]);
++                int qn = 0, qo = 0, qw = 0, qb = 0;
++                for (size_t i = 0; i < keypoints.size(); ++i)
++                {
++                    keypoints[i].class_id = qfield.classify(keypoints[i].pt);
++                    switch (keypoints[i].class_id)
++                    {
++                        case 0: qn++; break;
++                        case 1: qo++; break;
++                        case 2: qw++; break;
++                        case 3: qb++; break;
++                        default: break;
++                    }
++                }
++#ifdef ORB_INNOVATION_TIMING
++                // Probe for the baseline groups (G0 / G1), which have no SpecularResample exit counters: the four
++                // counts are recovered from the class_id tags. Sharing one ORBQualityField with the SBA groups
++                // keeps the denominators of the two groups comparable; the loop is reused, with no second traversal.
++                g_timing().addClassCounts(qn, qo, qw, qb);
++#else
++                (void)qn; (void)qo; (void)qw; (void)qb;   // non-TIMING builds: silence unused-but-set warnings
++#endif
++            }
++#endif
+ 
+             const int scaledPatchSize = PATCH_SIZE*mvScaleFactor[level];
+ 
+@@ -1056,6 +1350,156 @@
+             computeOrientation(mvImagePyramid[level], allKeypoints[level], umax);
+     }
+ 
++#ifdef ORB_USE_SPECULAR_RESAMPLE
++    // Contribution 2 (SBA-FR) core: specular-boundary-aware harvesting with quality protection.
++    // The candidates in allKps live in the relative frame [0, width], as in DistributeOctTree, so
++    // overMask, the boundary band and the grid std are all built on imgROI and align with them.
++    static int orbClassifyKp(const Point2f& p, const Mat& overMask, const Mat& boundaryBand,
++                             float cellStd, double sigmaWeak)
++    {
++        int x=(int)p.x, y=(int)p.y;
++        if(x<0||y<0||x>=overMask.cols||y>=overMask.rows) return 0;
++        if(boundaryBand.at<uchar>(y,x)>0) return 3;   // boundary band: protected first (harvested)
++        if(overMask.at<uchar>(y,x)>0)   return 1;      // over-exposed interior: suppressed
++        if(cellStd < (float)sigmaWeak)   return 2;      // weak texture: floor kept
++        return 0;                                       // normal
++    }
++
++    vector<KeyPoint> ORBextractor::SpecularResample(
++        const Mat& image, const ORBBlockStats& stats, const vector<KeyPoint>& allKps,
++        int level, int minBorderX, int maxBorderX, int minBorderY, int maxBorderY,
++        int N, int& fin_b, int& fin_o, int& fin_w, int& fin_n)
++    {
++        fin_b=fin_o=fin_w=fin_n=0;
++        const int width  = maxBorderX - minBorderX;
++        const int height = maxBorderY - minBorderY;
++        if(allKps.empty() || width<=0 || height<=0) return vector<KeyPoint>();
++
++        // ROI in the relative frame (identical to the candidate frame)
++        const Mat imgROI = image(Rect(minBorderX, minBorderY, width, height));
++        const int w = imgROI.cols, h = imgROI.rows;
++
++        const double scale = mvScaleFactor[level];
++        const int overBW = max(1, (int)(ORB_F_OVER_BW / scale + 0.5));
++        const int overBH = max(1, (int)(ORB_F_OVER_BH / scale + 0.5));
++        const int cellW  = max(1, (int)(ORB_F_CELL_W  / scale + 0.5));
++        const int cellH  = max(1, (int)(ORB_F_CELL_H  / scale + 0.5));
++        const int w_b    = max(1, (int)(ORB_F_W_B     / scale + 0.5));
++
++        // 1. Over-exposure mask (35-px blocks, scaled) + closing to merge fragments; the saturated ratio is
++        //    read in O(1) from the shared integral images
++        Mat overMask = Mat::zeros(imgROI.size(), CV_8UC1);
++        for(int y=0; y<h; y+=overBH)
++        {
++            int bh = min(overBH, h-y);
++            for(int x=0; x<w; x+=overBW)
++            {
++                int bw = min(overBW, w-x);
++                if(stats.satRatio(minBorderX+x, minBorderY+y, bw, bh) > ORB_F_OE_THR)
++                    overMask(Rect(x,y,bw,bh)) = 255;
++            }
++        }
++        Mat kClose = getStructuringElement(MORPH_RECT, Size(7,7));
++        morphologyEx(overMask, overMask, MORPH_CLOSE, kClose);
++
++        // 2. Boundary band: a w_b-wide ring where the grey level leaves saturation and gradients reappear
++        Mat kDil = getStructuringElement(MORPH_RECT, Size(2*w_b+1, 2*w_b+1));
++        Mat overDil; dilate(overMask, overDil, kDil);
++        Mat invMask; bitwise_not(overMask, invMask);
++        Mat boundaryBand; bitwise_and(overDil, invMask, boundaryBand);
++
++        // 3. Grid std lookup and four-state reclassification into buckets (std read in O(1))
++        int cellCols = (w + cellW - 1)/cellW;
++        int cellRows = (h + cellH - 1)/cellH;
++        vector<float> cellStd(cellCols*cellRows, 0.f);
++        for(int cy=0; cy<cellRows; cy++)
++            for(int cx=0; cx<cellCols; cx++)
++            {
++                int x0=cx*cellW, y0=cy*cellH;
++                cellStd[cy*cellCols+cx] = (float)stats.stdDev(minBorderX+x0, minBorderY+y0,
++                                                             min(cellW,w-x0), min(cellH,h-y0));
++            }
++        auto stdAt = [&](const Point2f& p)->float{
++            int cx = min((int)p.x/cellW, cellCols-1);
++            int cy = min((int)p.y/cellH, cellRows-1);
++            if(cx<0||cy<0||cx>=cellCols||cy>=cellRows) return 0.f;
++            return cellStd[cy*cellCols+cx];
++        };
++
++        struct CellBucket { vector<KeyPoint> bnd, over, weak, norm; };
++        vector<CellBucket> buckets(cellCols*cellRows);
++        for(const auto& kp : allKps)
++        {
++            int flag = orbClassifyKp(kp.pt, overMask, boundaryBand, stdAt(kp.pt), ORB_F_SIGMA_WEAK);
++            int cx = min((int)kp.pt.x/cellW, cellCols-1);
++            int cy = min((int)kp.pt.y/cellH, cellRows-1);
++            if(cx<0||cy<0||cx>=cellCols||cy>=cellRows) continue;
++            int idx = cy*cellCols+cx;
++            if(flag==3)      buckets[idx].bnd.push_back(kp);
++            else if(flag==1) buckets[idx].over.push_back(kp);
++            else if(flag==2) buckets[idx].weak.push_back(kp);
++            else             buckets[idx].norm.push_back(kp);
++        }
++
++        // 4. Quality protection: boundary band and weak texture kept in full (harvest / floor), the
++        //    over-exposed interior capped at H_cap per cell (suppression), normal blocks free. H_cap comes
++        //    from orbAblation::params(): macro ORB_F_H_CAP (20) by default, overridable for the 10 / 40 scan.
++        //    The number of cells whose over-exposed candidates exceed H_cap is counted per frame, which
++        //    quantifies how often the cap binds; previously this was only inferred from the swing of beta.
++        const int  hcap    = orbAblation::params().hCap;
++        const bool needCnt = orbAblation::params().hcapProbe;
++        long nCellsOver = 0, nCellsHit = 0, nOverCand = 0, nOverKept = 0, nDropped = 0;
++        vector<KeyPoint> protectedAll;
++        for(auto& bkt : buckets)
++        {
++            auto byResp = [](const KeyPoint& a, const KeyPoint& b){ return a.response > b.response; };
++            sort(bkt.bnd.begin(),  bkt.bnd.end(),  byResp);
++            sort(bkt.over.begin(), bkt.over.end(), byResp);
++            sort(bkt.weak.begin(), bkt.weak.end(), byResp);
++            for(auto& k : bkt.bnd)  protectedAll.push_back(k);   // boundary band: kept in full (harvested)
++            for(auto& k : bkt.weak) protectedAll.push_back(k);  // weak texture: kept in full (floor)
++            int takeO = min((int)bkt.over.size(), hcap);
++            for(int i=0;i<takeO;i++) protectedAll.push_back(bkt.over[i]); // over-exposed interior: capped
++            for(auto& k : bkt.norm) protectedAll.push_back(k);  // normal: kept in full
++
++            if(needCnt && !bkt.over.empty())
++            {
++                ++nCellsOver;
++                nOverCand += (long)bkt.over.size();
++                nOverKept += (long)takeO;
++                if((int)bkt.over.size() > hcap)
++                {
++                    ++nCellsHit;
++                    nDropped += (long)bkt.over.size() - (long)hcap;
++                }
++            }
++        }
++        if(needCnt)
++            orbAblation::HcapProbe::inst().addLevel(level, (int)nCellsOver, (int)nCellsHit,
++                                                    nOverCand, nOverKept, nDropped);
++
++        // 5. The protected candidates go to the native octree, which restores spatial uniformity and
++        //    closes the selection at the unchanged total budget N
++        int target = min((int)protectedAll.size(), N);
++        vector<KeyPoint> kp_final = DistributeOctTree(protectedAll, minBorderX, maxBorderX,
++                                                      minBorderY, maxBorderY, target, level);
++
++        for(auto& kp : kp_final)
++        {
++            int flag = orbClassifyKp(kp.pt, overMask, boundaryBand, stdAt(kp.pt), ORB_F_SIGMA_WEAK);
++            if(flag==3)      fin_b++;
++            else if(flag==1) fin_o++;
++            else if(flag==2) fin_w++;
++            else             fin_n++;
++#ifdef ORB_INNOVATION_QUALITY
++            // The four-state tag travels through cv::KeyPoint::class_id (0/1/2/3, see ORBQualityField::classify)
++            kp.class_id = flag;
++#endif
++        }
++        return kp_final;
++    }
++#endif
++
+     static void computeDescriptors(const Mat& image, vector<KeyPoint>& keypoints, Mat& descriptors,
+                                    const vector<Point>& pattern)
+     {
+@@ -1073,6 +1517,9 @@
+             return -1;
+ 
+         Mat image = _image.getMat();
++#ifdef ORB_INNOVATION_TIMING
++        auto _fe_t0 = std::chrono::steady_clock::now();
++#endif
+         assert(image.type() == CV_8UC1 );
+ 
+         // Pre-compute the scale pyramid
+@@ -1146,6 +1593,11 @@
+             }
+         }
+         //cout << "[ORBextractor]: extracted " << _keypoints.size() << " KeyPoints" << endl;
++#ifdef ORB_INNOVATION_TIMING
++        auto _fe_t1 = std::chrono::steady_clock::now();
++        double _fe_ms = std::chrono::duration<double,std::milli>(_fe_t1 - _fe_t0).count();
++        ORB_SLAM3::g_timing().addFeatureMs(_fe_ms);
++#endif
+         return monoIndex;
+     }
+ 

@@ -1,0 +1,32 @@
+--- a/src/LoopClosing.cc
++++ b/src/LoopClosing.cc
+@@ -27,6 +27,7 @@
+ 
+ #include<mutex>
+ #include<thread>
++#include "ORBInnovationConfig.h"
+ 
+ 
+ namespace ORB_SLAM3
+@@ -63,6 +64,9 @@
+         //----------------------------
+         if(CheckNewKeyFrames())
+         {
++#ifdef ORB_INNOVATION_TIMING
++            auto _lc_t0 = std::chrono::steady_clock::now();
++#endif
+             if(mpLastCurrentKF)
+             {
+                 mpLastCurrentKF->mvpLoopCandKFs.clear();
+@@ -221,6 +225,11 @@
+ 
+             }
+             mpLastCurrentKF = mpCurrentKF;
++#ifdef ORB_INNOVATION_TIMING
++            auto _lc_t1 = std::chrono::steady_clock::now();
++            double _lc_ms = std::chrono::duration<double,std::milli>(_lc_t1 - _lc_t0).count();
++            ORB_SLAM3::g_timing().recordBackend("loopclosing", _lc_ms);
++#endif
+         }
+ 
+         ResetIfRequested();

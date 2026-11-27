@@ -1,0 +1,134 @@
+--- a/src/Tracking.cc
++++ b/src/Tracking.cc
+@@ -34,6 +34,7 @@
+ 
+ #include<mutex>
+ #include<chrono>
++#include "ORBInnovationConfig.h"
+ #include <include/CameraModels/Pinhole.h>
+ #include <include/CameraModels/KannalaBrandt8.h>
+ #include <include/MLPnPsolver.h>
+@@ -910,6 +911,9 @@
+ 
+ cv::Mat Tracking::GrabImageStereo(const cv::Mat &imRectLeft, const cv::Mat &imRectRight, const double &timestamp, string filename)
+ {
++#ifdef ORB_INNOVATION_TIMING
++    auto _fe_t0 = std::chrono::steady_clock::now();
++#endif
+     mImGray = imRectLeft;
+     cv::Mat imGrayRight = imRectRight;
+     mImRight = imRectRight;
+@@ -959,6 +963,12 @@
+     std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
+ 
+     double t_track = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(t1 - t0).count();
++
++#ifdef ORB_INNOVATION_TIMING
++    auto _fe_t1 = std::chrono::steady_clock::now();
++    double _fe_ms = std::chrono::duration<double,std::milli>(_fe_t1 - _fe_t0).count();
++    ORB_SLAM3::g_timing().recordFrontend(_fe_ms);
++#endif
+ 
+     /*cout << "trracking time: " << t_track << endl;
+     f_track_stats << setprecision(0) << mCurrentFrame.mTimeStamp*1e9 << ",";
+@@ -982,6 +992,9 @@
+ 
+ cv::Mat Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, const double &timestamp, string filename)
+ {
++#ifdef ORB_INNOVATION_TIMING
++    auto _fe_t0 = std::chrono::steady_clock::now();
++#endif
+     mImGray = imRGB;
+     cv::Mat imDepth = imD;
+ 
+@@ -1015,6 +1028,12 @@
+     std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
+ 
+     double t_track = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(t1 - t0).count();
++
++#ifdef ORB_INNOVATION_TIMING
++    auto _fe_t1 = std::chrono::steady_clock::now();
++    double _fe_ms = std::chrono::duration<double,std::milli>(_fe_t1 - _fe_t0).count();
++    ORB_SLAM3::g_timing().recordFrontend(_fe_ms);
++#endif
+ 
+     /*f_track_stats << setprecision(0) << mCurrentFrame.mTimeStamp*1e9 << ",";
+     f_track_stats << mvpLocalKeyFrames.size() << ",";
+@@ -1037,6 +1056,9 @@
+ 
+ cv::Mat Tracking::GrabImageMonocular(const cv::Mat &im, const double &timestamp, string filename)
+ {
++#ifdef ORB_INNOVATION_TIMING
++    auto _fe_t0 = std::chrono::steady_clock::now();
++#endif
+     mImGray = im;
+ 
+     if(mImGray.channels()==3)
+@@ -1085,6 +1107,12 @@
+     std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
+ 
+     double t_track = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(t1 - t0).count();
++
++#ifdef ORB_INNOVATION_TIMING
++    auto _fe_t1 = std::chrono::steady_clock::now();
++    double _fe_ms = std::chrono::duration<double,std::milli>(_fe_t1 - _fe_t0).count();
++    ORB_SLAM3::g_timing().recordFrontend(_fe_ms);
++#endif
+ 
+     /*f_track_stats << setprecision(0) << mCurrentFrame.mTimeStamp*1e9 << ",";
+     f_track_stats << mvpLocalKeyFrames.size() << ",";
+@@ -2494,6 +2522,15 @@
+     {
+         if(mCurrentFrame.mvpMapPoints[i])
+         {
++#ifdef ORB_INNOVATION_QUALITY
++            // Sequence-level per-class inlier rate, Section 4.2. Accumulated from the four-state
++            // quality label carried by the final keypoints.
++            // The sample must be taken BEFORE the outlier test: the branch that follows sets
++            // outliers to NULL and clears mvbOutlier,
++            // so after the loop every non-null entry is an inlier and matched equals inlier.
++            g_timing().addQualitySample(mCurrentFrame.mvKeys[i].class_id,
++                                        !mCurrentFrame.mvbOutlier[i]);
++#endif
+             if(mCurrentFrame.mvbOutlier[i])
+             {
+                 MapPoint* pMP = mCurrentFrame.mvpMapPoints[i];
+@@ -2514,6 +2551,11 @@
+         }
+     }
+ 
++#ifdef ORB_INNOVATION_QUALITY
++    g_timing().setFrameKeypointCount(mCurrentFrame.N);
++    g_timing().recordQuality("motion_model");
++#endif
++
+     if(mbOnlyTracking)
+     {
+         mbVO = nmatchesMap<10;
+@@ -2588,6 +2630,14 @@
+     {
+         if(mCurrentFrame.mvpMapPoints[i])
+         {
++#ifdef ORB_INNOVATION_QUALITY
++            // Sequence-level per-class inlier rate, Section 4.2, here for the local_map stage,
++            // the match that determines the final pose.
++            // In this stage mvbOutlier is set by the pose optimization and is not cleared inside
++            // the loop, so both matched and inlier can be counted correctly.
++            g_timing().addQualitySample(mCurrentFrame.mvKeys[i].class_id,
++                                        !mCurrentFrame.mvbOutlier[i]);
++#endif
+             if(!mCurrentFrame.mvbOutlier[i])
+             {
+                 mCurrentFrame.mvpMapPoints[i]->IncreaseFound();
+@@ -2603,6 +2653,11 @@
+                 mCurrentFrame.mvpMapPoints[i] = static_cast<MapPoint*>(NULL);
+         }
+     }
++
++#ifdef ORB_INNOVATION_QUALITY
++    g_timing().setFrameKeypointCount(mCurrentFrame.N);
++    g_timing().recordQuality("local_map");
++#endif
+ 
+     // Decide if the tracking was succesful
+     // More restrictive if there was a relocalization recently

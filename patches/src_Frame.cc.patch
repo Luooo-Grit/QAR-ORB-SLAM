@@ -1,0 +1,14 @@
+--- a/src/Frame.cc
++++ b/src/Frame.cc
+@@ -404,6 +404,11 @@
+ void Frame::ExtractORB(int flag, const cv::Mat &im, const int x0, const int x1)
+ {
+     vector<int> vLapping = {x0,x1};
++#ifdef ORB_INNOVATION_TIMING
++    // Tell the timer which camera this thread handles, 0 for left and 1 for right, so the
++    // stage times are stored in a per-camera slot instead of being summed across threads
++    ORB_SLAM3::g_timing().setEyeSlot(flag);
++#endif
+     if(flag==0)
+         monoLeft = (*mpORBextractorLeft)(im,cv::Mat(),mvKeys,mDescriptors,vLapping);
+     else

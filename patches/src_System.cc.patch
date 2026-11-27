@@ -1,0 +1,199 @@
+--- a/src/System.cc
++++ b/src/System.cc
+@@ -33,10 +33,155 @@
+ #include <boost/archive/xml_iarchive.hpp>
+ #include <boost/archive/xml_oarchive.hpp>
+ 
++#include <fstream>
++#include <mutex>
++#include <cstdlib>
++
+ namespace ORB_SLAM3
+ {
+ 
+ Verbose::eLevel Verbose::th = Verbose::VERBOSITY_NORMAL;
++
++//==============================================================================
++//  Online trajectory output, readable by evo
++//
++//  Default format is TUM: space separated, timestamp in seconds
++//      timestamp tx ty tz qx qy qz qw
++//  Default path: $QAR_OUTPUT_DIR/path.csv, or output/path.csv when QAR_OUTPUT_DIR is unset
++//
++//  Environment overrides, no rebuild needed:
++//      QAR_OUTPUT_DIR          output directory, shared with the timing and quality CSV
++//                              files of the feature extractor
++//      ORB_SLAM3_TRAJ_PATH     output file path; set to an empty string to disable the
++//                              online output
++//      ORB_SLAM3_TRAJ_FORMAT   set to "euroc" for comma separated fields with nanosecond
++//                              timestamps, the EuRoC ground-truth format, which allows
++//                              evo_ape euroc data.csv path.csv directly
++//==============================================================================
++namespace
++{
++    std::mutex    gTrajMutex;
++    std::ofstream gTrajFile;
++    bool          gTrajInited   = false;
++    bool          gTrajEnabled  = true;
++    bool          gTrajEurocFmt = false;
++    char          gTrajSep[2]   = " ";
++
++    std::string TrajPath()
++    {
++        const char* p = ::getenv("ORB_SLAM3_TRAJ_PATH");
++        if(p)
++            return std::string(p);
++        // Default: the same output directory used by the timing/quality dumps.
++        const char* d = ::getenv("QAR_OUTPUT_DIR");
++        return std::string((d && *d) ? d : "output") + "/path.csv";
++    }
++
++    void TrajInit()
++    {
++        gTrajInited = true;
++        const std::string path = TrajPath();
++        if(path.empty())
++        {
++            gTrajEnabled = false;
++            return;
++        }
++
++        const char* f = ::getenv("ORB_SLAM3_TRAJ_FORMAT");
++        gTrajEurocFmt = (f && std::string(f) == "euroc");
++        gTrajSep[0] = gTrajEurocFmt ? ',' : ' ';
++
++        // make sure the output directory exists
++        const size_t pos = path.find_last_of('/');
++        if(pos != std::string::npos && pos > 0)
++        {
++            const std::string cmd = "mkdir -p \"" + path.substr(0, pos) + "\"";
++            if(::system(cmd.c_str()) != 0)
++                cerr << "[ORB-SLAM3] WARNING: cannot create directory for " << path << endl;
++        }
++
++        gTrajFile.open(path.c_str(), std::ios::out | std::ios::trunc);
++        if(!gTrajFile.is_open())
++        {
++            cerr << "[ORB-SLAM3] WARNING: cannot open trajectory file: " << path << endl;
++            gTrajEnabled = false;
++            return;
++        }
++        gTrajFile << std::fixed;
++        cout << "[ORB-SLAM3] Realtime trajectory -> " << path
++             << (gTrajEurocFmt ? "   (EuRoC csv, ns)" : "   (TUM, s)") << endl;
++    }
++
++    // Tw : 4x4 CV_32F, pose of the sensor in the world frame, [R | t]
++    void TrajWrite(const cv::Mat &Tw, const double &timestamp)
++    {
++        std::lock_guard<std::mutex> lock(gTrajMutex);
++        if(!gTrajInited)
++            TrajInit();
++        if(!gTrajEnabled)
++            return;
++        if(Tw.empty() || Tw.rows < 4 || Tw.cols < 4)
++            return;
++
++        const cv::Mat R = Tw.rowRange(0,3).colRange(0,3);
++        const cv::Mat t = Tw.rowRange(0,3).col(3);
++        const std::vector<float> q = Converter::toQuaternion(R);
++        const double ts = gTrajEurocFmt ? timestamp * 1e9 : timestamp;
++
++        // EuRoC mode writes integer nanoseconds, TUM mode writes seconds
++        // with 6 decimals, that is microsecond resolution
++        if(gTrajEurocFmt)
++            gTrajFile << std::setprecision(0) << ts;
++        else
++            gTrajFile << std::setprecision(6) << ts;
++
++        gTrajFile << gTrajSep
++                  << std::setprecision(9) << t.at<float>(0) << gTrajSep
++                  << t.at<float>(1) << gTrajSep
++                  << t.at<float>(2) << gTrajSep
++                  << q[0] << gTrajSep << q[1] << gTrajSep << q[2] << gTrajSep << q[3] << "\n";
++        gTrajFile.flush();
++    }
++
++    void TrajClose()
++    {
++        std::lock_guard<std::mutex> lock(gTrajMutex);
++        if(gTrajFile.is_open())
++        {
++            gTrajFile.flush();
++            gTrajFile.close();
++        }
++    }
++
++    // Single entry point for the online file output. Tcw is the value returned by
++    // System::Track*(), world to camera
++    void SaveRealtimePose(Tracking* pTracker, const cv::Mat &Tcw, const double &timestamp,
++                          const bool bIMU, const int state)
++    {
++        // Write only while tracking is healthy, so no invalid pose is written before
++        // initialization or after tracking is lost
++        if(state != Tracking::OK && state != Tracking::OK_KLT && state != Tracking::RECENTLY_LOST)
++            return;
++        if(Tcw.empty())
++            return;
++
++        if(bIMU)
++        {
++            // In inertial mode the pose written is that of the body, that is the IMU, in the
++            // world frame, the same convention as the EuRoC and TUM-VI ground truth
++            TrajWrite(pTracker->mCurrentFrame.GetImuPose(), timestamp);
++        }
++        else
++        {
++            cv::Mat Twc = cv::Mat::eye(4,4,CV_32F);
++            cv::Mat Rwc = Tcw.rowRange(0,3).colRange(0,3).t();
++            cv::Mat twc = -Rwc*Tcw.rowRange(0,3).col(3);
++            Rwc.copyTo(Twc.rowRange(0,3).colRange(0,3));
++            twc.copyTo(Twc.rowRange(0,3).col(3));
++            TrajWrite(Twc, timestamp);
++        }
++    }
++}
+ 
+ System::System(const string &strVocFile, const string &strSettingsFile, const eSensor sensor,
+                const bool bUseViewer, const int initFr, const string &strSequence, const string &strLoadingFile):
+@@ -282,6 +427,9 @@
+     mTrackedMapPoints = mpTracker->mCurrentFrame.mvpMapPoints;
+     mTrackedKeyPointsUn = mpTracker->mCurrentFrame.mvKeysUn;
+ 
++    // Save the pose of the current frame online, in a format evo can read
++    SaveRealtimePose(mpTracker, Tcw, timestamp, (mSensor == IMU_STEREO), mTrackingState);
++
+     return Tcw;
+ }
+ 
+@@ -340,6 +488,10 @@
+     mTrackingState = mpTracker->mState;
+     mTrackedMapPoints = mpTracker->mCurrentFrame.mvpMapPoints;
+     mTrackedKeyPointsUn = mpTracker->mCurrentFrame.mvKeysUn;
++
++    // Save the pose of the current frame online, in a format evo can read
++    SaveRealtimePose(mpTracker, Tcw, timestamp, false, mTrackingState);
++
+     return Tcw;
+ }
+ 
+@@ -402,6 +554,9 @@
+     mTrackingState = mpTracker->mState;
+     mTrackedMapPoints = mpTracker->mCurrentFrame.mvpMapPoints;
+     mTrackedKeyPointsUn = mpTracker->mCurrentFrame.mvKeysUn;
++
++    // Save the pose of the current frame online, in a format evo can read
++    SaveRealtimePose(mpTracker, Tcw, timestamp, (mSensor == IMU_MONOCULAR), mTrackingState);
+ 
+     return Tcw;
+ }
+@@ -470,6 +625,9 @@
+         }
+         usleep(5000);
+     }
++
++    // Close and flush the online trajectory file
++    TrajClose();
+ 
+     if(mpViewer)
+         pangolin::BindToContext("ORB-SLAM2: Map Viewer");
